@@ -17,26 +17,25 @@ class TerrainGenerator:
         rng = Random(seed)
         rows = specification.rows
         columns = specification.columns
-        count = specification.count
+        count = specification.max_open_tiles
         topology = specification.topology
 
-        cells = None
-        if topology is TerrainTopology.STRAIGHT_PATH:
-            cells = self._straight_path(rows, columns, count, rng)
-        elif topology is TerrainTopology.BENT_PATH:
-            cells = self._bent_path(rows, columns, count, rng)
-        elif topology is TerrainTopology.BRANCHING_TREE:
+        if topology == TerrainTopology.STRAIGHT_PATH:
+            cells = self._straight_path(rows, columns, min(count, max(rows, columns)), rng)
+        elif topology == TerrainTopology.BENT_PATH:
+            cells = self._bent_path(rows, columns, min(count, rows + columns - 1), rng)
+        elif topology == TerrainTopology.BRANCHING_TREE:
             cells = self._branching_tree(rows, columns, count, rng)
         else:
             cells = self._general(rows, columns, count, rng)
 
-            if cells is not None:
-                grid = [["#"] * columns for _ in range(rows)]
-                for row, column in cells:
-                    grid[row][column] = "."
-                return Terrain(tuple("".join(line) for line in grid))
+        if cells is None:
+            raise GenerationFailure("TerrainGenerator", "NO_VALID_TERRAIN_WITHIN_ATTEMPTS")
 
-        raise GenerationFailure("TerrainGenerator", "NO_VALID_TERRAIN_WITHIN_ATTEMPTS")
+        grid = [["#"] * columns for _ in range(rows)]
+        for row, column in cells:
+            grid[row][column] = "."
+        return Terrain(tuple("".join(line) for line in grid))
 
     @staticmethod
     def _straight_path(rows, columns, count, rng):
@@ -99,7 +98,7 @@ class TerrainGenerator:
     def _branching_tree(rows, columns, count, rng):
         if count < 4 or rows * columns < count:
             return None
-        for _ in range(20):
+        for _ in range(500):
             cells = {(rng.randrange(rows), rng.randrange(columns))}
             parents = {}
             while len(cells) < count:

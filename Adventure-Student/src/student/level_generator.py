@@ -1,4 +1,4 @@
-"""TODO: build a canonical level using the injected terrain generator."""
+"""Build a level using the supplied terrain generator."""
 
 from collections import deque
 from random import Random
@@ -9,126 +9,128 @@ from src.api import (
     TerrainTopology,
 )
 
-_DELTAS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
 class LevelGenerator:
-    """Use the supplied TerrainGeneratorContract; do not instantiate a replacement."""
+    """Use the supplied terrain generator; do not create a new one."""
 
     def __init__(self, terrain_generator: TerrainGeneratorContract) -> None:
-        if not callable(getattr(terrain_generator, "generate_terrain", None)):
-            raise TypeError("terrain_generator must provide generate_terrain().")
         self._terrain_generator = terrain_generator
 
     def generate_level(self, specification: LevelSpecification, seed: int) -> LevelDefinition:
         rng = Random(seed)
-        terrain = self._terrain_generator.generate_terrain(specification.terrain_specification, seed)
-        artifact_cells = self._select_cells(terrain, specification.artifact_count, rng)
-        enemy_cells = self._select_cells(terrain, specification.enemy_count, rng)
-        start_cell = self._select_start_cell(terrain, rng)
-        exit_cell = self._select_exit_cell(terrain, rng)
+        terrain_spec = specification.terrain_spec
+        terrain = self._terrain_generator.generate_terrain(terrain_spec, seed)
 
-        artifacts = tuple(
-            ArtifactDefinition(
-                artifact_id=f"artifact-{index}",
-                position=Position(*cell),
-                value=rng.randint(specification.artifact_value_min, specification.artifact_value_max),
-            )
-            for index, cell in enumerate(artifact_cells)
-                )
-        enemies = tuple(
-                    EnemyDefinition(
-                        enemy_id=f"enemy-{index}",
-                        position=Position(*cell),
-                        encounter_penalty=rng.randint(specification.enemy_penalty_min, specification.enemy_penalty_max),
-                    )
-                    for index, cell in enumerate(enemy_cells)
-                )
+        # 1. List all floor cells.
+        cells = []
+        for row in range(terrain.rows):
+            for column in range(terrain.columns):
+                position = Position(row, column)
+                if terrain.is_traversable(position):
+                    cells.append(position)
+
+        # 2. Choose the start and exit.
+        start, exit_position = self._chooseEndpoints(terrain, cells, specification, rng)
+
+        # 3. Place artifacts and enemies (never on the start or exit).
+        free = [cell for cell in cells if cell != start and cell != exit_position]
+        rng.shuffle(free)
+        total = specification.artifact_count + specification.enemy_count
+
+        if total > len(free) and not specification.allow_entity_overlap:
+            raise GenerationFailure("LevelGenerator", "NOT_ENOUGH_CELLS")
+
+        spots = []
+        for index in range(total):
+            spots.append(free[index % len(free)])
+
+        artifacts = []
+        for index in range(specification.artifact_count):
+            value = rng.randint(specification.artifact_value_min, specification.artifact_value_max)
+            artifacts.append(ArtifactDefinition(f"artifact-{index}", spots[index], value))
+
+        enemies = []
+        for index in range(specification.enemy_count):
+            penalty = rng.randint(specification.enemy_penalty_min, specification.enemy_penalty_max)
+            position = spots[specification.artifact_count + index]
+            enemies.append(EnemyDefinition(f"enemy-{index}", position, penalty))
+
         return LevelDefinition(
-                    level_id=specification.level_id,
-                    profile_id=specification.profile_id,
-                    seed=seed,
-                    terrain=terrain,
-                    start=Position(*start_cell),
-                    exit=Position(*exit_cell),
-                    character=CharacterDefinition(specification.agent_id),
-                    artifacts=artifacts,
-                    enemies=enemies,
-                )
+            level_id=specification.level_id,
+            profile_id=specification.profile_id,
+            seed=seed,
+            terrain=terrain,
+            start=start,
+            exit=exit_position,
+            character=CharacterDefinition(specification.agent_id),
+            artifacts=tuple(artifacts),
+            enemies=tuple(enemies),
+        )
 
-        raise GenerationFailure("LevelGenerator", "NO_VALID_LEVEL_WITHIN_ATTEMPTS")
-
-    @staticmethod
-    def _graph(cells):
-        available = set(cells)
-        return {p: tuple((p[0] + dr, p[1] + dc) for dr, dc in _DELTAS
-                         if (p[0] + dr, p[1] + dc) in available) for p in cells}
-
-    @staticmethod
-    def _endpoint_pairs(cells, graph, topology):
-        if topology in (TerrainTopology.STRAIGHT_PATH, TerrainTopology.BENT_PATH):
-            leaves = [p for p in cells if len(graph[p]) == 1]
-            if len(leaves) != 2:
-                return []
-            pairs = [(leaves[0], leaves[1])]
-        else:
-            pairs = [(a, b) for i, a in enumerate(cells) for b in cells[i + 1:]]
+    def _neighbors(self, terrain, position):
         result = []
-        for start, end in pairs:
-            distances = {start: 0}
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            neighbor = Position(position.row + dr, position.column + dc)
+            if terrain.is_traversable(neighbor):
+                result.append(neighbor)
+        return result
+
+    def _distances(self, terrain, start):
+        distances = {start: 0}
+        queue = deque([start])
+        while queue:
+            current = queue.popleft()
+            for neighbor in self._neighbors(terrain, current):
+                if neighbor not in distances:
+                    distances[neighbor] = distances[current] + 1
+                    queue.append(neighbor)
+        return distances
+
+    def _chooseEndpoints(self, terrain, cells, specification, rng):
+        # Paths and trees must start and end at a dead end.
+        candidates = cells
+        if specification.terrain_spec.topology != TerrainTopology.GENERAL:
+            candidates = [c for c in cells if len(self._neighbors(terrain, c)) == 1]
+
+        pairs = []
+        for start in candidates:
+            distances = self._distances(terrain, start)
+            for end in candidates:
+                moves = distances.get(end, 0)
+                if (start != end
+                        and specification.min_route_moves <= moves <= specification.max_route_moves):
+                    pairs.append((start, end))
+
+        if specification.require_alternate_path:
+            pairs = [p for p in pairs if self._hasTwoRoutes(terrain, p[0], p[1])]
+
+        if not pairs:
+            raise GenerationFailure("LevelGenerator", "NO_VALID_ENDPOINTS")
+        return rng.choice(pairs)
+
+    def _hasTwoRoutes(self, terrain, start, end):
+        # Find one route, then block each of its steps and search again.
+        parents = {start: None}
+        queue = deque([start])
+        while queue:
+            current = queue.popleft()
+            for neighbor in self._neighbors(terrain, current):
+                if neighbor not in parents:
+                    parents[neighbor] = current
+                    queue.append(neighbor)
+
+        child = end
+        while child != start:
+            blocked = {child, parents[child]}
+            seen = {start}
             queue = deque([start])
             while queue:
                 current = queue.popleft()
-                for neighbor in graph[current]:
-                    if neighbor not in distances:
-                        distances[neighbor] = distances[current] + 1
+                for neighbor in self._neighbors(terrain, current):
+                    if {current, neighbor} != blocked and neighbor not in seen:
+                        seen.add(neighbor)
                         queue.append(neighbor)
-            if end in distances:
-                result.append((start, end, distances[end]))
-        return result
-
-    @staticmethod
-    def _shape_is_valid(specification, graph, start, end):
-        degrees = {p: len(neighbors) for p, neighbors in graph.items()}
-        branches = sum(degree >= 3 for degree in degrees.values())
-        dead_ends = sum(degree == 1 for degree in degrees.values())
-        if branches < specification.min_branch_tiles or dead_ends > specification.max_dead_end_tiles:
-            return False
-        if specification.require_alternate_path:
-            # An alternate route exists iff an edge on a start-to-exit path is not a bridge.
-            parent = {start: None}
-            discovery = {start: 0}
-            low = {start: 0}
-            bridges = set()
-            stack = [(start, iter(graph[start]))]
-            while stack:
-                node, iterator = stack[-1]
-                neighbor = next(iterator, None)
-                if neighbor is None:
-                    stack.pop()
-                    previous = parent[node]
-                    if previous is not None:
-                        if low[node] > discovery[previous]:
-                            bridges.add((previous, node))
-                        low[previous] = min(low[previous], low[node])
-                    continue
-                if neighbor == parent[node]:
-                    continue
-                if neighbor in discovery:
-                    low[node] = min(low[node], discovery[neighbor])
-                else:
-                    parent[neighbor] = node
-                    discovery[neighbor] = low[neighbor] = len(discovery)
-                    stack.append((neighbor, iter(graph[neighbor])))
-            node = end
-            while node != start:
-                previous = parent.get(node)
-                if previous is None:
-                    return False
-                if (previous, node) not in bridges:
-                    return True
-                node = previous
-            return False
-        return True
-
-        # Preserve specification identities and seed; choose valid opposite endpoints.
-        raise NotImplementedError("TODO LevelGenerator.generate_level")
+            if end in seen:
+                return True
+            child = parents[child]
+        return False
